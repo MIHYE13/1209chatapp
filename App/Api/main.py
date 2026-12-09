@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 import os
 import secrets
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -84,11 +86,19 @@ app.add_middleware(
 )
 
 
-def db() -> sqlite3.Connection:
+@contextmanager
+def db() -> Iterator[sqlite3.Connection]:
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def now_iso() -> str:
@@ -157,6 +167,26 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(activity_id, group_no),
+                FOREIGN KEY(activity_id) REFERENCES activities(id)
+            );
+            CREATE TABLE IF NOT EXISTS group_turns (
+                activity_id INTEGER NOT NULL,
+                group_no INTEGER NOT NULL,
+                current_role TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(activity_id, group_no),
+                FOREIGN KEY(activity_id) REFERENCES activities(id)
+            );
+            CREATE TABLE IF NOT EXISTS ai_turn_triggers (
+                trigger_message_id INTEGER PRIMARY KEY,
+                activity_id INTEGER NOT NULL,
+                group_no INTEGER NOT NULL,
+                target_name TEXT NOT NULL,
+                target_role TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                ai_message_id INTEGER,
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
                 FOREIGN KEY(activity_id) REFERENCES activities(id)
             );
             """
@@ -334,6 +364,7 @@ def bootstrap(authorization: str | None = Header(default=None)) -> dict[str, Any
             "SELECT * FROM feedback WHERE activity_id = ? AND group_no = ?",
             (student["activity_id"], student["group_no"]),
         ).fetchone()
+        current_turn = ensure_group_turn(connection, student["activity_id"], student["group_no"])
     return {
         "student": {"name": student["name"], "groupNo": student["group_no"], "role": student["role"]},
         "activity": activity_payload(activity),
@@ -341,6 +372,7 @@ def bootstrap(authorization: str | None = Header(default=None)) -> dict[str, Any
         "messages": [serialize_message(row) for row in messages],
         "workItems": [serialize_work_item(row) for row in items],
         "feedback": serialize_feedback(feedback) if feedback else None,
+        "currentTurn": current_turn,
     }
 
 
@@ -376,6 +408,154 @@ def serialize_feedback(row: sqlite3.Row) -> dict[str, Any]:
         "publishedBy": row["published_by"],
         "updatedAt": row["updated_at"],
     }
+
+
+def group_members(connection: sqlite3.Connection, activity_id: int, group_no: int) -> list[sqlite3.Row]:
+    return connection.execute(
+        "SELECT name, role FROM students WHERE activity_id = ? AND group_no = ? ORDER BY id",
+        (activity_id, group_no),
+    ).fetchall()
+
+
+def ensure_group_turn(connection: sqlite3.Connection, activity_id: int, group_no: int) -> dict[str, str] | None:
+    members = group_members(connection, activity_id, group_no)
+    if not members:
+        return None
+    roles_present = [role for role in ROLES if any(member["role"] == role for member in members)]
+    saved = connection.execute(
+        "SELECT current_role FROM group_turns WHERE activity_id = ? AND group_no = ?",
+        (activity_id, group_no),
+    ).fetchone()
+    current_role = saved["current_role"] if saved and saved["current_role"] in roles_present else roles_present[0]
+    if not saved or saved["current_role"] != current_role:
+        connection.execute(
+            """INSERT INTO group_turns (activity_id, group_no, current_role, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(activity_id, group_no) DO UPDATE SET current_role = excluded.current_role,
+            updated_at = excluded.updated_at""",
+            (activity_id, group_no, current_role, now_iso()),
+        )
+    current_student = next(member["name"] for member in members if member["role"] == current_role)
+    return {"role": current_role, "studentName": current_student}
+
+
+def advance_turn_for_message(
+    connection: sqlite3.Connection,
+    student: sqlite3.Row,
+    message_id: int,
+    message_kind: str,
+) -> dict[str, Any] | None:
+    """Advance a guided turn exactly once for an on-turn text message."""
+    current = ensure_group_turn(connection, student["activity_id"], student["group_no"])
+    if not current or message_kind != "text" or current["role"] != student["role"]:
+        return None
+    existing = connection.execute(
+        "SELECT status FROM ai_turn_triggers WHERE trigger_message_id = ?",
+        (message_id,),
+    ).fetchone()
+    if existing:
+        return None
+    members = group_members(connection, student["activity_id"], student["group_no"])
+    roles_present = [role for role in ROLES if any(member["role"] == role for member in members)]
+    next_index = (roles_present.index(current["role"]) + 1) % len(roles_present)
+    next_role = roles_present[next_index]
+    next_student = next(member["name"] for member in members if member["role"] == next_role)
+    timestamp = now_iso()
+    connection.execute(
+        """INSERT INTO ai_turn_triggers
+        (trigger_message_id, activity_id, group_no, target_name, target_role, status, created_at)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
+        (message_id, student["activity_id"], student["group_no"], next_student, next_role, timestamp),
+    )
+    connection.execute(
+        """INSERT INTO group_turns (activity_id, group_no, current_role, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(activity_id, group_no) DO UPDATE SET current_role = excluded.current_role,
+        updated_at = excluded.updated_at""",
+        (student["activity_id"], student["group_no"], next_role, timestamp),
+    )
+    return {"role": next_role, "studentName": next_student, "triggerMessageId": message_id}
+
+
+def create_auto_role_question(trigger_message_id: int) -> sqlite3.Row:
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("OpenAI API key is not configured")
+    with db() as connection:
+        trigger = connection.execute(
+            "SELECT * FROM ai_turn_triggers WHERE trigger_message_id = ? AND status = 'pending'",
+            (trigger_message_id,),
+        ).fetchone()
+        if not trigger:
+            raise RuntimeError("AI turn trigger is not pending")
+        activity = connection.execute("SELECT * FROM activities WHERE id = ?", (trigger["activity_id"],)).fetchone()
+        recent = connection.execute(
+            """SELECT sender_name, sender_role, content FROM messages
+            WHERE activity_id = ? AND group_no = ? ORDER BY id DESC LIMIT 8""",
+            (trigger["activity_id"], trigger["group_no"]),
+        ).fetchall()[::-1]
+    context = {
+        "topic": activity["topic"],
+        "objective": activity["objective"],
+        "nextStudent": trigger["target_name"],
+        "nextRole": trigger["target_role"],
+        "recentChat": [dict(row) for row in recent],
+    }
+    instruction = """너는 초등학교 5~6학년 과학 탐구 모둠의 보조교사다.
+다음 차례 학생이 바로 자기 생각을 말하도록 돕는 질문 한 문장만 작성한다.
+정답, 평가, 긴 설명, 목록은 쓰지 않는다. 학생 이름과 역할을 자연스럽게 부르고 최근 대화에 이어서 묻는다."""
+    client = OpenAI(api_key=api_key)
+    response = client.responses.create(
+        model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+        instructions=instruction,
+        input=json.dumps(context, ensure_ascii=False),
+        max_output_tokens=100,
+    )
+    question = response.output_text.strip().strip('"')[:400]
+    if not question:
+        raise RuntimeError("OpenAI returned an empty question")
+    with db() as connection:
+        trigger = connection.execute(
+            "SELECT * FROM ai_turn_triggers WHERE trigger_message_id = ? AND status = 'pending'",
+            (trigger_message_id,),
+        ).fetchone()
+        if not trigger:
+            raise RuntimeError("AI turn trigger was already handled")
+        cursor = connection.execute(
+            """INSERT INTO messages
+            (activity_id, group_no, sender_name, sender_role, kind, content, created_at)
+            VALUES (?, ?, 'AI 보조교사', '도움', 'ai', ?, ?)""",
+            (trigger["activity_id"], trigger["group_no"], question, now_iso()),
+        )
+        connection.execute(
+            """UPDATE ai_turn_triggers SET status = 'completed', ai_message_id = ?, completed_at = ?
+            WHERE trigger_message_id = ? AND status = 'pending'""",
+            (cursor.lastrowid, now_iso(), trigger_message_id),
+        )
+        return connection.execute("SELECT * FROM messages WHERE id = ?", (cursor.lastrowid,)).fetchone()
+
+
+async def send_auto_role_question(trigger_message_id: int, room_key: str) -> None:
+    try:
+        ai_message = await asyncio.to_thread(create_auto_role_question, trigger_message_id)
+    except Exception:
+        with db() as connection:
+            connection.execute(
+                """UPDATE ai_turn_triggers SET status = 'failed', completed_at = ?
+                WHERE trigger_message_id = ? AND status = 'pending'""",
+                (now_iso(), trigger_message_id),
+            )
+        return
+    await hub.broadcast(room_key, {"type": "message", "message": serialize_message(ai_message)})
+
+
+background_tasks: set[asyncio.Task[None]] = set()
+
+
+def schedule_auto_role_question(trigger_message_id: int, room_key: str) -> None:
+    task = asyncio.create_task(send_auto_role_question(trigger_message_id, room_key))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
 
 
 class RoomHub:
@@ -447,7 +627,11 @@ async def websocket_room(websocket: WebSocket, token: str = Query(...)) -> None:
                     ),
                 )
                 row = connection.execute("SELECT * FROM messages WHERE id = ?", (cursor.lastrowid,)).fetchone()
+                turn = advance_turn_for_message(connection, student, row["id"], row["kind"])
             await hub.broadcast(room_key, {"type": "message", "message": serialize_message(row)})
+            if turn:
+                await hub.broadcast(room_key, {"type": "turn", "currentTurn": turn})
+                schedule_auto_role_question(turn["triggerMessageId"], room_key)
     except WebSocketDisconnect:
         hub.disconnect(room_key, websocket)
 
@@ -577,7 +761,9 @@ async def ai_suggest(authorization: str | None = Header(default=None)) -> dict[s
 
 
 def teacher_authorized(code: str | None) -> None:
-    expected = os.getenv("TEACHER_CODE", "teacher-demo")
+    expected = os.getenv("TEACHER_CODE", "").strip()
+    if not expected:
+        raise HTTPException(503, "교사 인증 설정을 확인해 주세요.")
     if not code or not secrets.compare_digest(code, expected):
         raise HTTPException(403, "교사 코드를 확인해 주세요.")
 
@@ -687,6 +873,7 @@ async def reset_activity_students(
     with db() as connection:
         count = connection.execute("SELECT COUNT(*) FROM students WHERE activity_id = ?", (activity["id"],)).fetchone()[0]
         connection.execute("DELETE FROM students WHERE activity_id = ?", (activity["id"],))
+        connection.execute("DELETE FROM group_turns WHERE activity_id = ?", (activity["id"],))
     for group_no in range(1, 7):
         await hub.broadcast(hub.key(activity["id"], group_no), {"type": "registration_reset"})
     return {"deletedStudents": count}
@@ -707,9 +894,11 @@ async def reset_group_conversation(
             "SELECT COUNT(*) FROM messages WHERE activity_id = ? AND group_no = ?",
             (activity["id"], group_no),
         ).fetchone()[0]
+        connection.execute("DELETE FROM ai_turn_triggers WHERE activity_id = ? AND group_no = ?", (activity["id"], group_no))
         connection.execute("DELETE FROM messages WHERE activity_id = ? AND group_no = ?", (activity["id"], group_no))
         connection.execute("DELETE FROM work_items WHERE activity_id = ? AND group_no = ?", (activity["id"], group_no))
         connection.execute("DELETE FROM feedback WHERE activity_id = ? AND group_no = ?", (activity["id"], group_no))
+        connection.execute("DELETE FROM group_turns WHERE activity_id = ? AND group_no = ?", (activity["id"], group_no))
     removed_files = 0
     for file_path in UPLOAD_DIR.glob(f"{activity['id']}_{group_no}_*"):
         if file_path.is_file():

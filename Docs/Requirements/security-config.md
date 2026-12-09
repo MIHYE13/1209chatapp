@@ -16,6 +16,9 @@
 - `OPENAI_API_KEY`와 `TEACHER_CODE`는 Cloud Run의 일반 환경변수 값으로 직접 입력하지 않고 Google Secret Manager 참조로만 주입해야 합니다.
 - 배포 검토 화면이나 로그에 비밀값이 평문으로 표시된 경우 해당 값을 노출된 것으로 간주하고 즉시 삭제한 뒤 키를 폐기·교체해야 합니다.
 - 비밀 참조가 완성되기 전에는 공개 서비스를 `DEPLOYMENT_MODE=health-only`로 유지해야 합니다.
+- 로컬 `.env.local` 파일은 Cloud Run에 업로드하지 않으며 운영 `OPENAI_API_KEY`는 Secret Manager 참조로만 주입해야 합니다.
+- 로컬 키를 운영 배포에 재사용할 때도 자동화 도구가 값을 읽거나 복사하지 않고 사용자가 Secret Manager 입력 화면에서 직접 입력해야 합니다.
+- `TEACHER_CODE`가 설정되지 않은 경우 기본 코드를 사용하지 않고 교사 API를 차단해야 합니다.
 
 ## 미확정 요구사항
 

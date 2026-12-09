@@ -48,7 +48,7 @@ python -m http.server 5173 --bind 0.0.0.0 --directory App/Web
 
 - 활동 코드: `SCIENCE6`
 - 학급: `5학년 1반`
-- 교사 코드: `.env.local`의 `TEACHER_CODE` 또는 기본값 `teacher-demo`
+- 교사 코드: `.env.local`에 직접 설정한 `TEACHER_CODE` 값
 
 ## 환경변수
 
@@ -57,10 +57,11 @@ python -m http.server 5173 --bind 0.0.0.0 --directory App/Web
 ```env
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4.1-mini
-TEACHER_CODE=teacher-demo
+TEACHER_CODE=<로컬에서만 사용할 교사 코드>
 ```
 
 API 키는 브라우저로 전달되지 않으며 OpenAI 호출은 백엔드에서만 수행됩니다.
+`TEACHER_CODE`가 설정되지 않으면 교사 API는 안전하게 요청을 거부합니다.
 
 백엔드에는 실제 프론트엔드 Origin을 설정합니다.
 

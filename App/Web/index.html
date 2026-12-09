@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#6c4dff">
+  <meta name="theme-color" content="#0b3d32">
   <title>모둠 탐구실</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -18,7 +18,8 @@
         </div>
         <p class="brand-name">모둠 탐구실</p>
       </div>
-      <h1 id="entry-title">생각을 나누면<br>우리만의 탐구가 시작돼요.</h1>
+      <p class="season-note"><span aria-hidden="true">✦</span> 겨울 탐구 주간</p>
+      <h1 id="entry-title">겨울의 질문을 모아<br>우리만의 탐구를 시작해요.</h1>
       <p class="entry-description">질문하고, 근거를 찾고, 함께 정리해요. 네 가지 역할이 모이면 대화가 한 편의 탐구 과정이 됩니다.</p>
 
       <div class="role-stories" aria-label="모둠의 네 가지 역할">
@@ -136,6 +137,7 @@
             <span aria-hidden="true">✦</span> AI에게 다음 단계 묻기
           </button>
         </div>
+        <div id="current-turn" class="current-turn" role="status" aria-live="polite"></div>
         <div id="chat-status" class="chat-status" role="status">모둠원과 연결하고 있어요.</div>
         <ol id="message-list" class="message-list" aria-live="polite"></ol>
         <form id="message-form" class="message-composer">

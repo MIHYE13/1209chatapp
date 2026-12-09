@@ -18,6 +18,7 @@ App/Api/data/
 
 # Local reference and generated inspection files
 참고용/
+강의용/
 tmp/
 
 # Dependency and build output

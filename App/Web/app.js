@@ -6,6 +6,7 @@ const state = {
   messages: [],
   workItems: [],
   feedback: null,
+  currentTurn: null,
   socket: null,
   timerHandle: null,
   teacherCode: sessionStorage.getItem("teacher-code") || "",
@@ -111,6 +112,8 @@ function renderMembers() {
   list.textContent = "";
   state.members.forEach((member) => {
     const item = document.createElement("li");
+    const isCurrent = member.name === state.currentTurn?.studentName && member.role === state.currentTurn?.role;
+    item.classList.toggle("is-current-turn", isCurrent);
     const name = document.createElement("span");
     name.textContent = member.name;
     const role = document.createElement("span");
@@ -119,6 +122,19 @@ function renderMembers() {
     item.append(name, role);
     list.append(item);
   });
+  renderCurrentTurn();
+}
+
+function renderCurrentTurn() {
+  const turn = $("#current-turn");
+  if (!state.currentTurn) {
+    turn.textContent = "모둠원이 모이면 역할 차례를 안내합니다.";
+    return;
+  }
+  const mine = state.currentTurn.studentName === state.student?.name;
+  turn.textContent = mine
+    ? `지금은 ${state.currentTurn.role} ${state.currentTurn.studentName}님의 차례예요. 생각을 들려주세요.`
+    : `지금은 ${state.currentTurn.role} ${state.currentTurn.studentName}님의 차례예요.`;
 }
 
 function startTimer(endsAt, selector, onEnd = () => {}) {
@@ -277,6 +293,9 @@ function connectSocket() {
       list.scrollTop = list.scrollHeight;
     } else if (event.type === "work_item") {
       upsertWorkItem(event.workItem);
+    } else if (event.type === "turn") {
+      state.currentTurn = event.currentTurn;
+      renderMembers();
     } else if (event.type === "feedback") {
       state.feedback = event.feedback;
       renderStudentFeedback();
@@ -307,9 +326,11 @@ function connectSocket() {
       state.messages = [];
       state.workItems = [];
       state.feedback = null;
+      state.currentTurn = null;
       renderMessages();
       renderWorkItems();
       $("#chat-status").textContent = "교사가 이 모둠의 대화 기록을 초기화했습니다.";
+      setTimeout(refreshBootstrap, 100);
     } else if (event.type === "error") {
       showToast(event.message);
     }
@@ -330,6 +351,7 @@ async function refreshBootstrap() {
     state.messages = data.messages;
     state.workItems = data.workItems;
     state.feedback = data.feedback;
+    state.currentTurn = data.currentTurn;
     renderActivity();
     renderMessages();
     renderWorkItems();
@@ -344,6 +366,7 @@ async function enterStudentRoom() {
   state.messages = data.messages;
   state.workItems = data.workItems;
   state.feedback = data.feedback;
+  state.currentTurn = data.currentTurn;
   showView("student");
   renderActivity();
   renderMessages();
