@@ -48,6 +48,23 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 ROLES = ["이끄미", "기록이", "나누미", "지키미"]
+DEFAULT_ACTIVITY_CODE = "SCIENCE6"
+DEFAULT_ACTIVITY_CLASS = "5학년 1반"
+DEFAULT_ACTIVITY_TOPIC = "자원과 에너지를 효율적이고 지속 가능하게 이용하려면 어떻게 해야 할까?"
+DEFAULT_ACTIVITY_OBJECTIVE = "근거 자료와 측정 결과를 바탕으로 자원과 에너지를 효율적이고 지속 가능하게 이용하는 방법을 설명한다."
+DEFAULT_ACTIVITY_STEPS = [
+    "현상 관찰과 탐구 기록",
+    "재생에너지 조사 카드와 출처 정리",
+    "친구에게 설명하고 핵심 내용 기록",
+    "지속 가능한 에너지 이용 방법 정리",
+    "에너지 효율 주택 설계·제작·측정",
+    "결과 해석과 결과물 제작",
+    "짝 모둠 피드백 반영",
+    "발표와 평가",
+]
+LEGACY_ACTIVITY_TOPIC = "우리 주변에서 물이 증발하는 조건은 무엇일까?"
+LEGACY_ACTIVITY_OBJECTIVE = "근거를 나누고 역할에 따라 탐구 계획을 세운다."
+LEGACY_ACTIVITY_STEPS = ["궁금한 점 모으기", "역할과 할 일 정하기", "근거 자료 모으기", "탐구 계획 공유하기"]
 ALLOWED_FILE_TYPES = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -191,21 +208,38 @@ def init_db() -> None:
             );
             """
         )
-        exists = connection.execute("SELECT 1 FROM activities WHERE code = ?", ("SCIENCE6",)).fetchone()
-        if not exists:
+        activity = connection.execute(
+            "SELECT topic, objective, steps_json FROM activities WHERE code = ?",
+            (DEFAULT_ACTIVITY_CODE,),
+        ).fetchone()
+        if not activity:
             start = datetime.now(timezone.utc)
             connection.execute(
                 """INSERT INTO activities
                 (code, class_name, topic, objective, steps_json, started_at, ends_at, active)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
                 (
-                    "SCIENCE6",
-                    "5학년 1반",
-                    "우리 주변에서 물이 증발하는 조건은 무엇일까?",
-                    "근거를 나누고 역할에 따라 탐구 계획을 세운다.",
-                    json.dumps(["궁금한 점 모으기", "역할과 할 일 정하기", "근거 자료 모으기", "탐구 계획 공유하기"], ensure_ascii=False),
+                    DEFAULT_ACTIVITY_CODE,
+                    DEFAULT_ACTIVITY_CLASS,
+                    DEFAULT_ACTIVITY_TOPIC,
+                    DEFAULT_ACTIVITY_OBJECTIVE,
+                    json.dumps(DEFAULT_ACTIVITY_STEPS, ensure_ascii=False),
                     start.isoformat(),
                     (start + timedelta(minutes=60)).isoformat(),
+                ),
+            )
+        elif (
+            activity["topic"] == LEGACY_ACTIVITY_TOPIC
+            and activity["objective"] == LEGACY_ACTIVITY_OBJECTIVE
+            and activity["steps_json"] == json.dumps(LEGACY_ACTIVITY_STEPS, ensure_ascii=False)
+        ):
+            connection.execute(
+                "UPDATE activities SET topic = ?, objective = ?, steps_json = ? WHERE code = ?",
+                (
+                    DEFAULT_ACTIVITY_TOPIC,
+                    DEFAULT_ACTIVITY_OBJECTIVE,
+                    json.dumps(DEFAULT_ACTIVITY_STEPS, ensure_ascii=False),
+                    DEFAULT_ACTIVITY_CODE,
                 ),
             )
 
